@@ -27,7 +27,7 @@ import time
 import numpy as np
 import pandas as pd
 
-__all__ = ["load_shots", "lance_columns", "load_roi", "match_frames", "roi_config",
+__all__ = ["load_shots", "lance_columns", "make_roi", "load_roi", "match_frames", "roi_config",
            "find_lance", "find_zarr", "DETECTOR"]
 
 DETECTOR = "det-eh1-jungfrau2"
@@ -254,6 +254,30 @@ def _zarr():
     except ImportError:
         pass
     return zarr
+
+
+DETECTOR_SHAPE = (512, 1024)            # Jungfrau (ny, nx)
+
+
+def make_roi(xmin, xmax, ymin, ymax, name="roi", shape=DETECTOR_SHAPE):
+    """Define a rectangular ROI from pixel limits, for ``load_roi``.
+
+    Limits follow Python slicing: columns xmin ... xmax-1 and rows ymin ... ymax-1 are
+    included, so the ROI is ``frame[ymin:ymax, xmin:xmax]`` and has (xmax-xmin) x (ymax-ymin)
+    pixels. x is the detector column (0 ... 1023), y the row (0 ... 511), as in ``imshow``.
+
+    Returns a dict in the same format as the ROI configs stored by the endstation
+    (``{"id", "x", "y", "w", "h"}``) plus the limits, so it can be passed directly to
+    ``load_roi`` and compared with ``roi_config``.
+    """
+    xmin, xmax, ymin, ymax = (int(round(v)) for v in (xmin, xmax, ymin, ymax))
+    ny, nx = shape
+    if not (0 <= xmin < xmax <= nx):
+        raise ValueError(f"need 0 <= xmin < xmax <= {nx}, got xmin={xmin}, xmax={xmax}")
+    if not (0 <= ymin < ymax <= ny):
+        raise ValueError(f"need 0 <= ymin < ymax <= {ny}, got ymin={ymin}, ymax={ymax}")
+    return {"id": name, "x": xmin, "y": ymin, "w": xmax - xmin, "h": ymax - ymin,
+            "xmin": xmin, "xmax": xmax, "ymin": ymin, "ymax": ymax}
 
 
 def _roi_box(roi):
