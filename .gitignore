@@ -1,0 +1,10 @@
+# Whitelist: only the helper module, the example notebook and the example data go to GitHub.
+/*
+!/.gitignore
+!/README.md
+!/requirements.txt
+!/FXS_Zarr_Lance_example.zip
+!/Analysis/
+/Analysis/*
+!/Analysis/tepalxfel.py
+!/Analysis/example.ipynb

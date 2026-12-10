@@ -1,0 +1,9 @@
+numpy
+pandas
+matplotlib
+zarr>=3
+numcodecs
+pylance        # imported as "lance"; do NOT pip install "lance"
+pyarrow
+jupyter
+tqdm           # optional, nicer progress bars
