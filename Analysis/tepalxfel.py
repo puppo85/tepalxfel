@@ -341,3 +341,6 @@ def match_frames(index, shots, how="left"):
     if shots.duplicated(keys).any():
         raise ValueError("duplicate (timestamp, pulseId) in shots: select a single run first")
     return index.merge(shots, on=keys, how=how, validate="many_to_one")
+
+
+#michele note to test git
