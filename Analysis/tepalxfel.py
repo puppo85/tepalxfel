@@ -30,6 +30,8 @@ import pandas as pd
 __all__ = ["load_shots", "lance_columns", "make_roi", "load_roi", "match_frames", "roi_config",
            "find_frame", "load_frame", "plot_frame",
            "add_roi_sum", "label_shots", "pump_probe", "plot_traces",
+           "roi_sum", "roi_com", "roi_width", "fit_background", "fit_gauss2d", "ROI_FUNCS",
+           "analyze_image", "analyze_roi",
            "find_lance", "find_zarr", "DETECTOR"]
 
 DETECTOR = "det-eh1-jungfrau2"
@@ -641,6 +643,310 @@ def plot_traces(traces, scan="delay", pols=("CPR", "CPL"), xlabel=None, title=No
         fig.suptitle(title)
     fig.tight_layout()
     return fig, ax
+
+
+# --------------------------------------------------------------------------- ROI calculations
+# Every function takes one ROI image ``img`` (2-D array, rows = y, columns = x, NaNs allowed)
+# and the ``roi`` it was cut from (for detector coordinates), and returns a dict of named
+# numbers. ``analyze_roi`` turns those names into DataFrame columns ``<roi name>_<key>``.
+
+def _roi_grid(img, roi=None):
+    """Detector x, y coordinates of every pixel of ``img``."""
+    x0, y0 = (0, 0) if roi is None else _roi_box(roi)[:2]
+    ny, nx = img.shape
+    y, x = np.mgrid[y0:y0 + ny, x0:x0 + nx]
+    return x.astype(float), y.astype(float)
+
+
+def _prepare(img, threshold=None, background=None):
+    """Optionally subtract a constant / plane and zero pixels below ``threshold``."""
+    a = np.asarray(img, dtype=float)
+    if background is not None:
+        a = a - background
+    if threshold is not None:
+        a = np.where(a > threshold, a, 0.0)
+    return a
+
+
+def roi_sum(img, roi=None, threshold=None):
+    """Sum of the ROI pixels (NaNs ignored); ``threshold`` zeros pixels below it first.
+    Keys: sum, npix (number of finite pixels)."""
+    a = _prepare(img, threshold)
+    return {"sum": float(np.nansum(a)), "npix": int(np.isfinite(a).sum())}
+
+
+def roi_com(img, roi=None, threshold=None, background=None):
+    """Centre of mass (intensity-weighted mean position) in detector pixels.
+
+    threshold  : pixels below it count as 0 (useful on sparse single-shot images, where
+                 negative pedestal noise pulls the centre of mass around)
+    background : constant or 2-D array subtracted first, e.g. ``fit_background(...)['plane']``
+    Keys: com_x, com_y."""
+    a = _prepare(img, threshold, background)
+    x, y = _roi_grid(a, roi)
+    w = np.where(np.isfinite(a), a, 0.0)
+    s = w.sum()
+    if s == 0 or not np.isfinite(s):
+        return {"com_x": np.nan, "com_y": np.nan}
+    return {"com_x": float((w * x).sum() / s), "com_y": float((w * y).sum() / s)}
+
+
+def roi_width(img, roi=None, threshold=None, background=None):
+    """Width from the second central moments: sigma_x, sigma_y (pixels) and the x-y
+    correlation, sigma_x^2 = sum(I (x - com_x)^2) / sum(I). Same options as ``roi_com``.
+    Keys: com_x, com_y, sigma_x, sigma_y, sigma_xy, fwhm_x, fwhm_y (2.3548 sigma)."""
+    a = _prepare(img, threshold, background)
+    x, y = _roi_grid(a, roi)
+    w = np.where(np.isfinite(a), a, 0.0)
+    s = w.sum()
+    out = dict.fromkeys(["com_x", "com_y", "sigma_x", "sigma_y", "sigma_xy", "fwhm_x", "fwhm_y"],
+                        np.nan)
+    if s == 0 or not np.isfinite(s):
+        return out
+    cx, cy = (w * x).sum() / s, (w * y).sum() / s
+    vx, vy = (w * (x - cx) ** 2).sum() / s, (w * (y - cy) ** 2).sum() / s
+    vxy = (w * (x - cx) * (y - cy)).sum() / s
+    sx = np.sqrt(vx) if vx > 0 else np.nan            # negative variance: noise-dominated ROI
+    sy = np.sqrt(vy) if vy > 0 else np.nan
+    out.update(com_x=float(cx), com_y=float(cy), sigma_x=float(sx), sigma_y=float(sy),
+               sigma_xy=float(vxy), fwhm_x=float(2.3548 * sx), fwhm_y=float(2.3548 * sy))
+    return out
+
+
+def _border_mask(shape, border):
+    m = np.zeros(shape, bool)
+    m[:border, :] = m[-border:, :] = m[:, :border] = m[:, -border:] = True
+    return m
+
+
+def fit_background(img, roi=None, region="border", border=5, mask=None, return_plane=False):
+    """Fit a linear 2-D background  b0 + bx (x - xc) + by (y - yc)  (xc, yc = ROI centre).
+
+    region : 'border' fits only a frame ``border`` pixels wide around the ROI edge (keeps a
+             peak in the middle out of the fit); 'all' fits every pixel (ROI with no peak);
+             or give a boolean ``mask`` (True = use the pixel).
+    Keys: bkg_b0 (background at the ROI centre = mean background per pixel), bkg_bx, bkg_by
+    (slopes per pixel), bkg_sum (background summed over the ROI), net_sum (ROI sum minus
+    bkg_sum), bkg_rms (scatter of the fitted pixels around the plane).
+    ``return_plane=True`` also returns the fitted plane image under 'plane'."""
+    a = np.asarray(img, dtype=float)
+    x, y = _roi_grid(a, roi)
+    xc, yc = x.mean(), y.mean()
+    if mask is None:
+        mask = np.ones(a.shape, bool) if region == "all" else _border_mask(a.shape, border)
+    use = mask & np.isfinite(a)
+    out = dict.fromkeys(["bkg_b0", "bkg_bx", "bkg_by", "bkg_sum", "net_sum", "bkg_rms"], np.nan)
+    if use.sum() < 3:
+        return out
+    A = np.column_stack([np.ones(use.sum()), x[use] - xc, y[use] - yc])
+    coef, *_ = np.linalg.lstsq(A, a[use], rcond=None)
+    plane = coef[0] + coef[1] * (x - xc) + coef[2] * (y - yc)
+    finite = np.isfinite(a)
+    out.update(bkg_b0=float(coef[0]), bkg_bx=float(coef[1]), bkg_by=float(coef[2]),
+               bkg_sum=float(plane[finite].sum()),
+               net_sum=float(np.nansum(a) - plane[finite].sum()),
+               bkg_rms=float(np.std(a[use] - A @ coef)))
+    if return_plane:
+        out["plane"] = plane
+    return out
+
+
+def _gauss_plane(p, x, y, xc, yc):
+    A, x0, y0, sx, sy, b0, bx, by = p
+    g = np.exp(-0.5 * (((x - x0) / sx) ** 2 + ((y - y0) / sy) ** 2))
+    return A * g + b0 + bx * (x - xc) + by * (y - yc), g
+
+
+def fit_gauss2d(img, roi=None, p0=None, max_iter=100, tol=1e-8, return_model=False):
+    """Fit a 2-D Gaussian (axes along x and y) on a linear 2-D background:
+
+        A exp(-(x-x0)^2 / 2 sx^2 - (y-y0)^2 / 2 sy^2) + b0 + bx (x-xc) + by (y-yc)
+
+    by Levenberg-Marquardt least squares (numpy only, NaN pixels ignored, equal weights).
+    Starting values come from ``fit_background`` (border) and the moments of the
+    background-subtracted image, or give ``p0`` = [A, x0, y0, sx, sy, b0, bx, by].
+    Keys: g_amp, g_x0, g_y0, g_sx, g_sy, g_fwhm_x, g_fwhm_y, g_int (2 pi A sx sy),
+    g_b0, g_bx, g_by, their errors '<key>_err' (from the covariance scaled by the reduced
+    chi^2), g_redchi2 and g_ok (1 = converged, centre inside the ROI, sensible widths and
+    amplitude > 3 x its error; else 0).
+    Single-shot images are often too sparse for a stable fit; fit averaged images instead
+    when g_ok is mostly 0."""
+    a = np.asarray(img, dtype=float)
+    x, y = _roi_grid(a, roi)
+    xc, yc = x.mean(), y.mean()
+    use = np.isfinite(a)
+    xv, yv, dv = x[use], y[use], a[use]
+    names = ["g_amp", "g_x0", "g_y0", "g_sx", "g_sy", "g_b0", "g_bx", "g_by"]
+    out = {k: np.nan for k in names + [k + "_err" for k in names]}
+    out.update(g_fwhm_x=np.nan, g_fwhm_y=np.nan, g_int=np.nan, g_redchi2=np.nan, g_ok=0)
+    npar = 8
+    if dv.size <= npar:
+        return out
+
+    if p0 is None:
+        bk = fit_background(a, roi, region="border", return_plane=True)
+        plane = bk["plane"] if np.isfinite(bk["bkg_b0"]) else np.zeros_like(a)
+        net = np.where(use, a - plane, 0.0)
+        pos = np.clip(net, 0, None)
+        if pos.sum() <= 0:
+            return out
+        mom = roi_width(pos, roi)
+        iy, ix = np.unravel_index(np.argmax(np.where(use, net, -np.inf)), a.shape)
+        sx0 = np.clip(mom["sigma_x"] / 2, 1.0, a.shape[1] / 2) if np.isfinite(mom["sigma_x"]) else 3.0
+        sy0 = np.clip(mom["sigma_y"] / 2, 1.0, a.shape[0] / 2) if np.isfinite(mom["sigma_y"]) else 3.0
+        p = np.array([net[iy, ix], x[iy, ix], y[iy, ix], sx0, sy0,
+                      np.nan_to_num(bk["bkg_b0"]), np.nan_to_num(bk["bkg_bx"]),
+                      np.nan_to_num(bk["bkg_by"])], dtype=float)
+    else:
+        p = np.asarray(p0, dtype=float)
+
+    def resid_jac(p):
+        m, g = _gauss_plane(p, xv, yv, xc, yc)
+        A, x0, y0, sx, sy = p[:5]
+        dx, dy = xv - x0, yv - y0
+        J = np.column_stack([g, A * g * dx / sx ** 2, A * g * dy / sy ** 2,
+                             A * g * dx ** 2 / sx ** 3, A * g * dy ** 2 / sy ** 3,
+                             np.ones_like(xv), xv - xc, yv - yc])
+        return dv - m, J
+
+    lam = 1e-3
+    r, J = resid_jac(p)
+    chi2 = r @ r
+    converged = False
+    for _ in range(max_iter):
+        JTJ, JTr = J.T @ J, J.T @ r
+        try:
+            step = np.linalg.solve(JTJ + lam * np.diag(np.diag(JTJ) + 1e-12), JTr)
+        except np.linalg.LinAlgError:
+            break
+        p_new = p + step
+        p_new[3:5] = np.abs(p_new[3:5])
+        r_new, J_new = resid_jac(p_new)
+        chi2_new = r_new @ r_new
+        if np.isfinite(chi2_new) and chi2_new < chi2:
+            rel = (chi2 - chi2_new) / max(chi2, 1e-300)
+            p, r, J, chi2 = p_new, r_new, J_new, chi2_new
+            lam = max(lam / 10, 1e-12)
+            if rel < tol:
+                converged = True
+                break
+        else:
+            lam *= 10
+            if lam > 1e12:
+                converged = True                 # no further improvement possible
+                break
+
+    dof = dv.size - npar
+    redchi2 = chi2 / dof
+    try:
+        cov = np.linalg.inv(J.T @ J) * redchi2
+        err = np.sqrt(np.clip(np.diag(cov), 0, None))
+    except np.linalg.LinAlgError:
+        err = np.full(npar, np.nan)
+    A, x0, y0, sx, sy = p[:5]
+    inside = (x.min() <= x0 <= x.max()) and (y.min() <= y0 <= y.max())
+    significant = A > 0 and np.isfinite(err[0]) and A > 3 * err[0]   # peak at least 3 sigma
+    sensible = (converged and inside and significant
+                and 0.3 < sx < a.shape[1] and 0.3 < sy < a.shape[0])
+    for k, v, e in zip(names, p, err):
+        out[k], out[k + "_err"] = float(v), float(e)
+    out.update(g_fwhm_x=float(2.3548 * sx), g_fwhm_y=float(2.3548 * sy),
+               g_int=float(2 * np.pi * A * sx * sy), g_redchi2=float(redchi2),
+               g_ok=int(sensible))
+    if return_model:
+        out["model"] = _gauss_plane(p, x, y, xc, yc)[0]
+    return out
+
+
+ROI_FUNCS = {"sum": roi_sum, "com": roi_com, "width": roi_width,
+             "bkg": fit_background, "gauss": fit_gauss2d}
+
+
+def _resolve_funcs(funcs):
+    """'com' / callable / ('bkg', {'region': 'all'}) / {name: callable} -> [(callable, kwargs)]."""
+    if isinstance(funcs, (str,)) or callable(funcs):
+        funcs = [funcs]
+    if isinstance(funcs, dict):
+        funcs = list(funcs.values())
+    out = []
+    for f in funcs:
+        kw = {}
+        if isinstance(f, tuple):
+            f, kw = f
+        if isinstance(f, str):
+            if f not in ROI_FUNCS:
+                raise KeyError(f"unknown ROI function {f!r}; choose from {list(ROI_FUNCS)}")
+            f = ROI_FUNCS[f]
+        out.append((f, kw))
+    return out
+
+
+def analyze_image(img, roi=None, funcs=("sum", "com", "width")):
+    """Run ROI functions on one image (a single frame or an averaged image) -> dict."""
+    res = {}
+    for f, kw in _resolve_funcs(funcs):
+        r = f(img, roi, **kw)
+        res.update({k: v for k, v in r.items() if np.ndim(v) == 0})
+    return res
+
+
+def analyze_roi(df, zarr_path, roi, funcs=("sum", "com", "width"), name=None, steps=None,
+                pulses=None, overwrite=False, detector=DETECTOR, progress=True):
+    """Run ROI functions on every frame in the Zarr group and append the results to ``df``.
+
+    roi     : from ``make_roi`` (its ``name`` is used), a stored ROI config, or (x, y, w, h)
+    funcs   : names from ROI_FUNCS ('sum', 'com', 'width', 'bkg', 'gauss'), callables
+              ``f(img, roi) -> dict``, or (name_or_callable, {kwargs}) pairs, e.g.
+              ``["com", ("bkg", {"region": "all"}), "gauss"]``
+    name    : column prefix (default: the ROI id). Columns are ``<name>_<key>``, e.g.
+              ``bi111_com_x``, ``bi111_g_sx``.
+    overwrite : if any of the new columns already exist in ``df`` a ValueError lists them,
+              unless ``overwrite=True``.
+
+    Frames are matched to ``df`` on (timestamp, pulseId); shots without a frame get NaN.
+    Returns a new DataFrame (``df`` itself is not changed).
+    """
+    roi_d = roi.to_dict() if hasattr(roi, "to_dict") else (json.loads(roi) if isinstance(roi, str) else roi)
+    name = name or (roi_d.get("id") if isinstance(roi_d, dict) else None)
+    if not name:
+        raise ValueError("give name= for an ROI without an id")
+    flist = _resolve_funcs(funcs)
+    x, y, w, h = _roi_box(roi_d)
+
+    images, index, _ = _open_images(zarr_path, detector)
+    n_steps, n_pulses = images.shape[:2]
+    si, pi = _as_index(steps, n_steps), _as_index(pulses, n_pulses)
+    psel = slice(pi[0], pi[-1] + 1) if np.all(np.diff(pi) == 1) else pi
+
+    # column names from a dry run on a blank image, then the overwrite check before any work
+    keys = list(analyze_image(np.zeros((h, w)), roi_d, flist))
+    cols = [f"{name}_{k}" for k in keys]
+    clash = [c for c in cols if c in df.columns]
+    if clash and not overwrite:
+        raise ValueError(f"columns already in the DataFrame: {clash}. "
+                         "Use overwrite=True to replace them, or another name=.")
+
+    rows = []
+    with _bar(total=len(si) * len(pi), desc=f"ROI {name}", unit="shot", disable=not progress) as bar:
+        for s in si:
+            block = np.asarray(images[int(s), psel, y:y + h, x:x + w])
+            ids = np.asarray(index[int(s), psel, :])
+            for k in range(block.shape[0]):
+                ts, pid = int(ids[k, 0]), int(ids[k, 1])
+                if ts >= 0 and pid >= 0 and np.isfinite(block[k]).any():
+                    r = analyze_image(block[k], roi_d, flist)
+                    rows.append([ts, pid] + [r.get(kk, np.nan) for kk in keys])
+                bar.update(1)
+
+    res = pd.DataFrame(rows, columns=["timestamp", "pulseId"] + cols)
+    if res.duplicated(["timestamp", "pulseId"]).any():
+        raise ValueError("repeated (timestamp, pulseId) in the Zarr index")
+    out = df.drop(columns=clash).merge(res, on=["timestamp", "pulseId"], how="left",
+                                       validate="many_to_one")
+    out.attrs = dict(df.attrs)
+    print(f"{name}: {len(cols)} columns, {out[cols[0]].notna().sum():,} of {len(out):,} shots "
+          f"matched to a frame" + (f" (replaced {len(clash)} columns)" if clash else ""))
+    return out
 
 
 #michele note to test git
