@@ -29,6 +29,7 @@ import pandas as pd
 
 __all__ = ["load_shots", "lance_columns", "make_roi", "load_roi", "match_frames", "roi_config",
            "find_frame", "load_frame", "plot_frame",
+           "add_roi_sum", "label_shots", "pump_probe", "plot_traces",
            "find_lance", "find_zarr", "DETECTOR"]
 
 DETECTOR = "det-eh1-jungfrau2"
@@ -473,6 +474,173 @@ def plot_frame(zarr_path, pulse_id=None, timestamp=None, step=None, pulse=None, 
     if colorbar:
         ax.figure.colorbar(im, ax=ax, shrink=0.8)
     return ax, frame, info
+
+
+# --------------------------------------------------------------------------- pump-probe analysis
+def add_roi_sum(shots, zarr_path, roi, name=None, steps=None, pulses=None, progress=True):
+    """Workflow step b): add the per-shot ROI sum from the Zarr frames as a new column.
+
+    Frames are matched to shots on (timestamp, pulseId). The column is ``<name>_sum``
+    (``name`` defaults to the ROI id); shots without a frame get NaN. Returns a new DataFrame.
+    """
+    if isinstance(roi, str):
+        roi = json.loads(roi)
+    if hasattr(roi, "to_dict"):
+        roi = roi.to_dict()
+    name = name or (roi.get("id") if isinstance(roi, dict) else None) or "roi"
+    col = f"{name}_sum"
+    sums, idx = load_roi(zarr_path, roi, steps=steps, pulses=pulses, reduce="sum",
+                         progress=progress)
+    idx[col] = sums.ravel()
+    idx = idx.loc[idx["valid"], ["timestamp", "pulseId", col]]
+    if idx.duplicated(["timestamp", "pulseId"]).any():
+        raise ValueError("repeated (timestamp, pulseId) in the Zarr index")
+    out = shots.drop(columns=[col], errors="ignore").merge(
+        idx, on=["timestamp", "pulseId"], how="left", validate="many_to_one")
+    n = out[col].notna().sum()
+    print(f"{col}: {n:,} of {len(out):,} shots matched to a frame")
+    out.attrs = dict(shots.attrs)
+    return out
+
+
+def label_shots(shots, scan="delay", laser_col="RATE_HX_30HZ", laser_on=True,
+                pol_pattern=("CPR", "CPL", "CPL", "CPR"), pol_col=None, pol_positions=None,
+                i0=None, i0_min=None, beam_col="XFEL_HX_BEAM"):
+    """Add the columns ``laser`` ('on'/'off'), ``pol`` and ``good`` to the shot table.
+
+    laser_col, laser_on : the shot is pumped when ``shots[laser_col] == laser_on``.
+    Polarisation, either
+      * pol_col + pol_positions: the stepper-motor column and {motor value: label},
+        e.g. {12.5: 'CPR', 37.5: 'CPL'}; each shot gets the label of the nearest position; or
+      * pol_pattern (default): the time order of the positions at each scan value. The shots
+        of one scan value are split into len(pol_pattern) blocks at the largest time gaps
+        (the motor moves), and the blocks are labelled in that order.
+    good : beam present (``beam_col``) and, if given, ``shots[i0] > i0_min``.
+    """
+    df = shots.copy()
+    df["laser"] = np.where(df[laser_col] == laser_on, "on", "off")
+
+    if pol_col is not None:
+        pos = np.array(list(pol_positions), dtype=float)
+        lab = np.array(list(pol_positions.values()))
+        near = np.abs(df[pol_col].to_numpy()[:, None] - pos[None, :]).argmin(axis=1)
+        df["pol"] = lab[near]
+    elif pol_pattern:
+        nb = len(pol_pattern)
+        df["pol_block"] = -1
+        for _, g in df.sort_values("timestamp").groupby(scan, sort=False):
+            if len(g) < nb:
+                continue
+            gaps = np.diff(g["timestamp"].to_numpy())
+            cuts = np.sort(np.argsort(gaps)[-(nb - 1):] + 1) if nb > 1 else []
+            block = np.zeros(len(g), int)
+            for c in cuts:
+                block[c:] += 1
+            df.loc[g.index, "pol_block"] = block
+        df["pol"] = np.where(df["pol_block"] >= 0,
+                             np.array(list(pol_pattern) + [None])[df["pol_block"]], None)
+    else:
+        df["pol"] = "all"
+
+    good = pd.Series(True, index=df.index)
+    if beam_col in df:
+        good &= df[beam_col].astype(bool)
+    if i0 is not None and i0_min is not None:
+        good &= df[i0] > i0_min
+    df["good"] = good & df["pol"].notna()
+    return df
+
+
+def pump_probe(shots, signal, i0=None, scan="delay", pols=("CPR", "CPL")):
+    """Workflow step c): reduce labelled shots (``label_shots``) to pump-probe traces.
+
+    For each scan value, polarisation and laser state:
+        I = sum(signal) / sum(i0)      (or the mean signal if i0 is None)
+    with its error from the shot-to-shot scatter. Then for each polarisation p
+        PP_p   = 1 - I_on / I_off
+    and the circular dichroism for laser off and on, and its pump-induced change
+        CD     = (I_CPR - I_CPL) / (I_CPR + I_CPL),   dCD = CD_on - CD_off
+    plus the dichroism of the pump-probe signals
+        PP_CD  = (PP_CPR - PP_CPL) / (PP_CPR + PP_CPL)   (noisy where PP is close to 0).
+
+    Returns (traces, groups): one row per scan value with all traces and errors, and the
+    long table per (scan, pol, laser) with n, I and I_err.
+    """
+    g = shots[shots["good"]].copy()
+    g = g[np.isfinite(g[signal])]
+    if i0 is not None:
+        g = g[np.isfinite(g[i0])]
+    keys = [scan, "pol", "laser"]
+    grp = g.groupby(keys)
+    red = pd.DataFrame({"n": grp.size(), "sum_signal": grp[signal].sum()})
+    if i0 is not None:
+        red["sum_i0"] = grp[i0].sum()
+        red["I"] = red["sum_signal"] / red["sum_i0"]
+        model = g[i0] * red["I"].reindex(pd.MultiIndex.from_frame(g[keys])).to_numpy()
+        res2 = ((g[signal] - model) ** 2).groupby([g[k] for k in keys]).sum()
+        red["I_err"] = np.sqrt(res2) / red["sum_i0"]
+    else:
+        red["I"] = grp[signal].mean()
+        red["I_err"] = grp[signal].std() / np.sqrt(red["n"])
+    red = red.reset_index()
+
+    w = red.pivot_table(index=scan, columns=["pol", "laser"], values=["I", "I_err", "n"])
+    w.columns = [f"{v}_{p}_{l}" for v, p, l in w.columns]
+    t = w.copy()
+
+    def ratio_err(a, ea, b, eb):
+        return np.abs(a / b) * np.sqrt((ea / a) ** 2 + (eb / b) ** 2)
+
+    for p in pols:
+        on, off = f"I_{p}_on", f"I_{p}_off"
+        if on in t and off in t:
+            t[f"PP_{p}"] = 1 - t[on] / t[off]
+            t[f"PP_{p}_err"] = ratio_err(t[on], t[f"I_err_{p}_on"], t[off], t[f"I_err_{p}_off"])
+    if len(pols) == 2:
+        R, L = pols
+        for l in ("off", "on"):
+            a, b = f"I_{R}_{l}", f"I_{L}_{l}"
+            if a in t and b in t:
+                ea, eb = t[f"I_err_{R}_{l}"], t[f"I_err_{L}_{l}"]
+                t[f"CD_{l}"] = (t[a] - t[b]) / (t[a] + t[b])
+                t[f"CD_{l}_err"] = 2 * np.sqrt((t[b] * ea) ** 2 + (t[a] * eb) ** 2) / (t[a] + t[b]) ** 2
+        if "CD_on" in t and "CD_off" in t:
+            t["dCD"] = t["CD_on"] - t["CD_off"]
+            t["dCD_err"] = np.hypot(t["CD_on_err"], t["CD_off_err"])
+        if f"PP_{R}" in t and f"PP_{L}" in t:
+            a, b = t[f"PP_{R}"], t[f"PP_{L}"]
+            ea, eb = t[f"PP_{R}_err"], t[f"PP_{L}_err"]
+            t["PP_CD"] = (a - b) / (a + b)
+            t["PP_CD_err"] = 2 * np.sqrt((b * ea) ** 2 + (a * eb) ** 2) / (a + b) ** 2
+    return t.reset_index(), red
+
+
+def plot_traces(traces, scan="delay", pols=("CPR", "CPL"), xlabel=None, title=None):
+    """Three panels: 1 - on/off per polarisation, CD laser off/on, and dCD = CD_on - CD_off."""
+    import matplotlib.pyplot as plt
+    fig, ax = plt.subplots(1, 3, figsize=(15, 4))
+    x = traces[scan]
+    for p in pols:
+        if f"PP_{p}" in traces:
+            ax[0].errorbar(x, traces[f"PP_{p}"], traces[f"PP_{p}_err"], fmt="o-", ms=3, label=p)
+    ax[0].set(ylabel="1 - I_on / I_off", title="pump-probe")
+    for l, mk in (("off", "o"), ("on", "s")):
+        if f"CD_{l}" in traces:
+            ax[1].errorbar(x, traces[f"CD_{l}"], traces[f"CD_{l}_err"], fmt=mk + "-", ms=3,
+                           label=f"laser {l}")
+    ax[1].set(ylabel=f"({pols[0]} - {pols[1]}) / ({pols[0]} + {pols[1]})", title="dichroism")
+    if "dCD" in traces:
+        ax[2].errorbar(x, traces["dCD"], traces["dCD_err"], fmt="o-", ms=3, c="k")
+    ax[2].set(ylabel="CD_on - CD_off", title="pump-induced dichroism change")
+    for a in ax:
+        a.axhline(0, c="0.7", lw=0.8)
+        a.set_xlabel(xlabel or scan)
+        if a.get_legend_handles_labels()[0]:
+            a.legend()
+    if title:
+        fig.suptitle(title)
+    fig.tight_layout()
+    return fig, ax
 
 
 #michele note to test git
