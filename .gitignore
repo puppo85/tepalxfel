@@ -8,3 +8,4 @@
 /Analysis/*
 !/Analysis/tepalxfel.py
 !/Analysis/example.ipynb
+!/Analysis/te_scan_analysis.ipynb
