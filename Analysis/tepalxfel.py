@@ -31,7 +31,7 @@ __all__ = ["load_shots", "lance_columns", "make_roi", "load_roi", "match_frames"
            "find_frame", "load_frame", "plot_frame",
            "add_roi_sum", "label_shots", "pump_probe", "plot_traces",
            "roi_sum", "roi_com", "roi_width", "fit_background", "fit_gauss2d", "ROI_FUNCS",
-           "analyze_image", "analyze_roi",
+           "analyze_image", "analyze_roi", "analyze_loaded",
            "find_lance", "find_zarr", "DETECTOR"]
 
 DETECTOR = "det-eh1-jungfrau2"
@@ -658,10 +658,16 @@ def _roi_grid(img, roi=None):
     return x.astype(float), y.astype(float)
 
 
-def _prepare(img, threshold=None, background=None):
-    """Optionally subtract a constant / plane and zero pixels below ``threshold``."""
+def _prepare(img, threshold=None, background=None, roi=None):
+    """Optionally subtract a background and zero pixels below ``threshold``.
+
+    background : a number, a 2-D array, or 'border' / 'all' to fit and subtract a linear
+                 2-D plane with ``fit_background`` first."""
     a = np.asarray(img, dtype=float)
-    if background is not None:
+    if isinstance(background, str):
+        plane = fit_background(a, roi, region=background, return_plane=True).get("plane")
+        a = a - (plane if plane is not None else 0.0)
+    elif background is not None:
         a = a - background
     if threshold is not None:
         a = np.where(a > threshold, a, 0.0)
@@ -680,9 +686,11 @@ def roi_com(img, roi=None, threshold=None, background=None):
 
     threshold  : pixels below it count as 0 (useful on sparse single-shot images, where
                  negative pedestal noise pulls the centre of mass around)
-    background : constant or 2-D array subtracted first, e.g. ``fit_background(...)['plane']``
+    background : subtracted first: a constant, a 2-D array, or 'border' / 'all' to fit a
+                 linear plane (``fit_background``) and subtract it
+    The two can be combined: e.g. background='border', threshold=0.5 (pixel units).
     Keys: com_x, com_y."""
-    a = _prepare(img, threshold, background)
+    a = _prepare(img, threshold, background, roi)
     x, y = _roi_grid(a, roi)
     w = np.where(np.isfinite(a), a, 0.0)
     s = w.sum()
@@ -695,7 +703,7 @@ def roi_width(img, roi=None, threshold=None, background=None):
     """Width from the second central moments: sigma_x, sigma_y (pixels) and the x-y
     correlation, sigma_x^2 = sum(I (x - com_x)^2) / sum(I). Same options as ``roi_com``.
     Keys: com_x, com_y, sigma_x, sigma_y, sigma_xy, fwhm_x, fwhm_y (2.3548 sigma)."""
-    a = _prepare(img, threshold, background)
+    a = _prepare(img, threshold, background, roi)
     x, y = _roi_grid(a, roi)
     w = np.where(np.isfinite(a), a, 0.0)
     s = w.sum()
@@ -946,6 +954,61 @@ def analyze_roi(df, zarr_path, roi, funcs=("sum", "com", "width"), name=None, st
     out.attrs = dict(df.attrs)
     print(f"{name}: {len(cols)} columns, {out[cols[0]].notna().sum():,} of {len(out):,} shots "
           f"matched to a frame" + (f" (replaced {len(clash)} columns)" if clash else ""))
+    return out
+
+
+def analyze_loaded(data, index, roi, funcs=("sum", "com", "width"), df=None, name=None,
+                   overwrite=False, progress=True):
+    """Run ROI functions on ROI images already in memory, i.e. the output of ``load_roi``.
+
+    data  : array (step, pulse, h, w) from ``load_roi(..., reduce=None)``, or (n, h, w)
+    index : the index DataFrame returned with it (timestamp, pulseId per image, same order)
+    roi   : the ROI used to load them (for detector coordinates and the column prefix)
+    df    : if given, the results are appended to it as in ``analyze_roi`` (same column
+            names ``<name>_<key>`` and the same overwrite check); otherwise a DataFrame with
+            one row per image (zarr_step, zarr_pulse, timestamp, pulseId + results) is returned.
+    """
+    roi_d = roi.to_dict() if hasattr(roi, "to_dict") else (json.loads(roi) if isinstance(roi, str) else roi)
+    name = name or (roi_d.get("id") if isinstance(roi_d, dict) else None)
+    if not name:
+        raise ValueError("give name= for an ROI without an id")
+    flist = _resolve_funcs(funcs)
+    x, y, w, h = _roi_box(roi_d)
+    imgs = np.asarray(data)
+    imgs = imgs.reshape(-1, *imgs.shape[-2:])
+    if imgs.shape[1:] != (h, w):
+        raise ValueError(f"images are {imgs.shape[1:]} but the ROI is {(h, w)} (h, w)")
+    if len(index) != len(imgs):
+        raise ValueError(f"{len(imgs)} images but {len(index)} index rows")
+
+    keys = list(analyze_image(np.zeros((h, w)), roi_d, flist))
+    cols = [f"{name}_{k}" for k in keys]
+    if df is not None:
+        clash = [c for c in cols if c in df.columns]
+        if clash and not overwrite:
+            raise ValueError(f"columns already in the DataFrame: {clash}. "
+                             "Use overwrite=True to replace them, or another name=.")
+
+    valid = index["valid"].to_numpy() if "valid" in index else np.ones(len(index), bool)
+    rows = []
+    with _bar(total=len(imgs), desc=f"ROI {name}", unit="image", disable=not progress) as bar:
+        for img, ok in zip(imgs, valid):
+            if ok and np.isfinite(img).any():
+                r = analyze_image(img, roi_d, flist)
+                rows.append([r.get(k, np.nan) for k in keys])
+            else:
+                rows.append([np.nan] * len(keys))
+            bar.update(1)
+    res = pd.concat([index.reset_index(drop=True),
+                     pd.DataFrame(rows, columns=cols)], axis=1)
+    if df is None:
+        return res
+    res = res.loc[valid, ["timestamp", "pulseId"] + cols]
+    out = df.drop(columns=clash).merge(res, on=["timestamp", "pulseId"], how="left",
+                                       validate="many_to_one")
+    out.attrs = dict(df.attrs)
+    print(f"{name}: {len(cols)} columns, {out[cols[0]].notna().sum():,} of {len(out):,} shots "
+          f"matched" + (f" (replaced {len(clash)} columns)" if clash else ""))
     return out
 
 
