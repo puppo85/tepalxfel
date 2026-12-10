@@ -28,6 +28,7 @@ import numpy as np
 import pandas as pd
 
 __all__ = ["load_shots", "lance_columns", "make_roi", "load_roi", "match_frames", "roi_config",
+           "find_frame", "load_frame", "plot_frame",
            "find_lance", "find_zarr", "DETECTOR"]
 
 DETECTOR = "det-eh1-jungfrau2"
@@ -365,6 +366,113 @@ def match_frames(index, shots, how="left"):
     if shots.duplicated(keys).any():
         raise ValueError("duplicate (timestamp, pulseId) in shots: select a single run first")
     return index.merge(shots, on=keys, how=how, validate="many_to_one")
+
+
+# --------------------------------------------------------------------------- single frames
+def _open_images(zarr_path, detector=DETECTOR):
+    zarr = _zarr()
+    zp = find_zarr(zarr_path)
+    if len(zp) != 1:
+        raise ValueError(f"expected one Zarr group, found {len(zp)}: {zp}")
+    g = zarr.open_group(zp[0], mode="r")
+    return g[detector], g["index"], zp[0]
+
+
+def find_frame(zarr_path, pulse_id=None, timestamp=None, step=None, pulse=None,
+               detector=DETECTOR):
+    """Locate one frame in the Zarr group. Give either
+
+    * ``pulse_id`` (the Lance ``pulseId``), optionally with ``timestamp`` if the pulse ID
+      repeats in the run, or ``timestamp`` alone, or
+    * ``step`` and ``pulse`` (zero-based Zarr indices; ``pulse`` defaults to 0).
+
+    Returns a dict: zarr_step, zarr_pulse, timestamp, pulseId.
+    """
+    _, index, _ = _open_images(zarr_path, detector)
+    if pulse_id is None and timestamp is None:
+        if step is None:
+            raise ValueError("give pulse_id and/or timestamp, or step (and pulse)")
+        pulse = 0 if pulse is None else int(pulse)
+        ts, pid = (int(v) for v in index[int(step), pulse, :])
+        return dict(zarr_step=int(step), zarr_pulse=pulse, timestamp=ts, pulseId=pid)
+
+    idx = index[:]                                   # (step, pulse, 2), small: ~1 MB per run
+    hit = np.ones(idx.shape[:2], bool)
+    if pulse_id is not None:
+        hit &= idx[..., 1] == int(pulse_id)
+    if timestamp is not None:
+        hit &= idx[..., 0] == int(timestamp)
+    s, p = np.nonzero(hit)
+    if len(s) == 0:
+        raise KeyError(f"no frame with pulseId={pulse_id}, timestamp={timestamp}")
+    if len(s) > 1:
+        found = [(int(a), int(b), int(idx[a, b, 0])) for a, b in zip(s, p)]
+        raise KeyError(f"{len(s)} frames match; add the timestamp. (step, pulse, timestamp): {found[:10]}")
+    s, p = int(s[0]), int(p[0])
+    return dict(zarr_step=s, zarr_pulse=p, timestamp=int(idx[s, p, 0]), pulseId=int(idx[s, p, 1]))
+
+
+def load_frame(zarr_path, pulse_id=None, timestamp=None, step=None, pulse=None,
+               detector=DETECTOR):
+    """Full 512 x 1024 frame of one shot (see ``find_frame`` for how to select it).
+
+    Returns (frame, info): float32 array (y, x) and the dict from ``find_frame``."""
+    info = find_frame(zarr_path, pulse_id, timestamp, step, pulse, detector)
+    images, _, _ = _open_images(zarr_path, detector)
+    frame = np.asarray(images[info["zarr_step"], info["zarr_pulse"]])
+    return frame, info
+
+
+def plot_frame(zarr_path, pulse_id=None, timestamp=None, step=None, pulse=None, roi=None,
+               ax=None, vmin=None, vmax=None, percentiles=(1, 99.5), log=False, cmap="viridis",
+               detector=DETECTOR, colorbar=True):
+    """Plot the full frame of one shot, with ROI box(es) drawn on top.
+
+    Select the shot as in ``find_frame`` (``pulse_id`` = Lance pulseId, or ``step``/``pulse``).
+    roi : one ROI or a list of ROIs, each from ``make_roi``, a stored ROI config (dict or
+          JSON string, e.g. ``roi_config(shots, 'bi111').iloc[0]``) or (x, y, w, h).
+    Colour limits default to the 1 / 99.5 percentiles; ``log=True`` for a log colour scale.
+
+    Returns (ax, frame, info).
+    """
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import LogNorm
+    from matplotlib.patches import Rectangle
+
+    frame, info = load_frame(zarr_path, pulse_id, timestamp, step, pulse, detector)
+    if ax is None:
+        _, ax = plt.subplots(figsize=(11, 5.5))
+    pix = frame[np.isfinite(frame) & (frame > 0)] if log else frame[np.isfinite(frame)]
+    lo, hi = np.percentile(pix, percentiles) if pix.size else (1e-3, 1)
+    vmin = lo if vmin is None else vmin
+    vmax = hi if vmax is None else vmax
+    if log:
+        norm = LogNorm(vmin=max(vmin, 1e-3), vmax=max(vmax, 2e-3))
+        im = ax.imshow(np.where(frame > 0, frame, np.nan), norm=norm, cmap=cmap)
+    else:
+        im = ax.imshow(frame, vmin=vmin, vmax=vmax, cmap=cmap)
+
+    if roi is not None:
+        rois = roi if isinstance(roi, list) else [roi]
+        colors = ["r", "w", "c", "m", "orange", "lime"]
+        for k, r in enumerate(rois):
+            if hasattr(r, "to_dict"):
+                r = r.to_dict()
+            elif isinstance(r, str):
+                r = json.loads(r)
+            x, y, w, h = _roi_box(r)
+            c = colors[k % len(colors)]
+            ax.add_patch(Rectangle((x - .5, y - .5), w, h, fill=False, ec=c, lw=1.5))
+            name = r.get("id") if isinstance(r, dict) else None
+            if name:
+                ax.text(x, y - 6, str(name), color=c, fontsize=9)
+
+    ax.set(xlabel="x (pixel)", ylabel="y (pixel)",
+           title=f"pulseId {info['pulseId']}, timestamp {info['timestamp']} "
+                 f"(zarr step {info['zarr_step']}, pulse {info['zarr_pulse']})")
+    if colorbar:
+        ax.figure.colorbar(im, ax=ax, shrink=0.8)
+    return ax, frame, info
 
 
 #michele note to test git
